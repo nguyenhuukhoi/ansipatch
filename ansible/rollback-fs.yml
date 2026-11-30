@@ -1,0 +1,251 @@
+---
+# AnsiPatch filesystem-snapshot rollback (job kind rollback, params.method = "fs"): bring the whole
+# root filesystem back to the snapshot taken with the patch job's checkpoint, then reboot.
+# Everything written on the root since the checkpoint is lost (packages, /etc, logs, data under /);
+# separate mounts (/boot, /home, other volumes) are not reverted. Each host prints one line:
+#   ANSIPATCH_RESULT {"kind": "rollback", "method": "fs", "fs_merged": true, "changed": [...], ...}
+#
+# Flow per host
+#   1. fs-snapshot verify: the snapshot exists, is valid (thick LV not full) and belongs to the root.
+#      A dry run stops here and reports what it would do.
+#   2. installed-json: the package list before (kept in a fact across the reboot: the helper
+#      directory is on the root and goes away with the rollback).
+#   3. boot-select: /boot separate and running a newer kernel -> boot the checkpoint's kernel next
+#      (grub-reboot on Debian/Ubuntu, grubby --set-default on the RHEL family).
+#   4. fs-snapshot merge: lvconvert --merge (LVM defers it to the next activation) or btrfs: the
+#      root subvolume is renamed <subvol>.pre-rollback-<job> and a writable copy of the read-only
+#      snapshot takes its name (the kernel mounts the root BY NAME: subvol=<name>).
+#   5. Reboot, upload the helper again, fs-snapshot verify-merged (LVM: wait up to 120 s for the
+#      merge; btrfs: the root is the copy, old root + used snapshot removed unless the old root
+#      holds nested subvolumes), boot-reconcile (separate /boot: kernels whose package is gone).
+#   6. Refresh the package inventory, fs-report: changed = packages before vs. after.
+#
+# Extra vars (set by AnsiPatch):
+#   fs_rollback      {inventory host name: {type, vg, lv, name, subvol, device, boot_separate, kernel}}
+#   fs_source_job_id the patch job whose snapshot is merged: its helper directory existed when the
+#                    snapshot was taken, so it comes back with the root and is removed after the reboot
+#   dry_run          bool - verify only
+#   reboot_timeout   seconds to wait for the rebooted host
+#   patch_serial     hosts rolled back at the same time (default 1)
+#   packages_dir     controller directory for the installed-package dump (tasks/packages.yml)
+
+- name: AnsiPatch filesystem snapshot rollback
+  hosts: all
+  gather_facts: false
+  serial: "{{ patch_serial | default(1) | int }}"
+  vars:
+    ansipatch_job_id: manual
+    fs_rollback: {}
+    fs_source_job_id: 0
+    dry_run: false
+    reboot_timeout: 600
+    packages_dir: ""
+    ansipatch_dir: "/var/lib/ansipatch/jobs/{{ ansipatch_job_id }}"
+    ansipatch_helper: "{{ ansipatch_dir }}/ansipatch_helper.py"
+    ansipatch_fs_plan: "{{ ansipatch_dir }}/fs-plan.json"
+    ansipatch_fs_before: "{{ ansipatch_dir }}/installed-before.json"
+    ansipatch_python: "{{ ansible_facts.python.executable }}"
+  tasks:
+    - name: Roll back the root filesystem
+      block:
+        - name: Validate filesystem rollback options
+          ansible.builtin.assert:
+            that:
+              - inventory_hostname in fs_rollback
+              - fs_rollback[inventory_hostname].type in ['lvm-thin', 'lvm-thick', 'btrfs']
+            fail_msg: "no filesystem snapshot plan for {{ inventory_hostname }}"
+            quiet: true
+
+        - name: Gather minimal facts
+          ansible.builtin.setup:
+            gather_subset: [min]
+
+        - name: Create helper directory (root-owned, under /var/lib/ansipatch)
+          ansible.builtin.import_tasks: tasks/helper_dir.yml
+
+        - name: Upload AnsiPatch helper
+          ansible.builtin.copy:
+            src: "{{ playbook_dir }}/files/ansipatch_helper.py"
+            dest: "{{ ansipatch_helper }}"
+            mode: "0700"
+
+        - name: Upload the filesystem rollback plan
+          ansible.builtin.copy:
+            content: "{{ fs_rollback[inventory_hostname] | to_json }}"
+            dest: "{{ ansipatch_fs_plan }}"
+            mode: "0600"
+
+        - name: Verify the snapshot
+          ansible.builtin.command:
+            argv: ["{{ ansipatch_python }}", "{{ ansipatch_helper }}", fs-snapshot, verify,
+                   --job-id, "{{ ansipatch_job_id }}", --plan, "{{ ansipatch_fs_plan }}"]
+          register: ansipatch_fs_verify
+          changed_when: false
+
+        - name: Show the filesystem rollback
+          ansible.builtin.debug:
+            msg: >-
+              {{ 'DRY RUN - would merge ' if dry_run | bool else 'Merging ' }}{{ (ansipatch_fs_verify.stdout
+              | from_json).detail }} and reboot{{ ' (kernel ' ~ fs_rollback[inventory_hostname].kernel ~ ')'
+              if fs_rollback[inventory_hostname].boot_separate else '' }}
+
+        - name: Record verify warnings
+          ansible.builtin.set_fact:
+            ansipatch_fs_warnings: "{{ (ansipatch_fs_verify.stdout | from_json).warnings | default([]) }}"
+
+        - name: Merge the snapshot and reboot
+          when: not dry_run | bool
+          block:
+            - name: Record the installed packages before the rollback
+              ansible.builtin.command:
+                argv: ["{{ ansipatch_python }}", "{{ ansipatch_helper }}", installed-json, --pkg-mgr,
+                       "{{ ansible_facts.pkg_mgr }}"]
+              register: ansipatch_fs_installed
+              changed_when: false
+
+            - name: Select the checkpoint kernel for the next boot (separate /boot)
+              ansible.builtin.command:
+                argv: ["{{ ansipatch_python }}", "{{ ansipatch_helper }}", boot-select, --plan, "{{ ansipatch_fs_plan }}"]
+              register: ansipatch_fs_boot
+              changed_when: (ansipatch_fs_boot.stdout | from_json).action != 'none'
+
+            # recorded now, not after the reboot: if the host does not come back, the job result
+            # (rescue report) and the console still say why the boot entry was not selected
+            - name: Record the kernel selection warnings
+              ansible.builtin.set_fact:
+                ansipatch_fs_warnings: "{{ ansipatch_fs_warnings + (ansipatch_fs_boot.stdout | from_json).warnings }}"
+
+            - name: Show the kernel selection warnings
+              when: (ansipatch_fs_boot.stdout | from_json).warnings | length > 0
+              ansible.builtin.debug:
+                msg: "WARNING: {{ (ansipatch_fs_boot.stdout | from_json).warnings | join(' | ') }}"
+
+            - name: Merge the snapshot (takes effect at the reboot)
+              ansible.builtin.command:
+                argv: ["{{ ansipatch_python }}", "{{ ansipatch_helper }}", fs-snapshot, merge,
+                       --job-id, "{{ ansipatch_job_id }}", --plan, "{{ ansipatch_fs_plan }}"]
+              register: ansipatch_fs_merge
+
+            - name: Reboot into the snapshot
+              ansible.builtin.reboot:
+                msg: "AnsiPatch job {{ ansipatch_job_id }}: rebooting into the filesystem snapshot"
+                reboot_timeout: "{{ reboot_timeout | int }}"
+                post_reboot_delay: 10
+              register: ansipatch_reboot
+
+            - name: Gather facts after the reboot
+              ansible.builtin.setup:
+                gather_subset: [min]
+
+            # the helper directory was on the root filesystem: it is gone now
+            - name: Create helper directory again (root-owned, under /var/lib/ansipatch)
+              ansible.builtin.import_tasks: tasks/helper_dir.yml
+
+            - name: Upload AnsiPatch helper again
+              ansible.builtin.copy:
+                src: "{{ playbook_dir }}/files/ansipatch_helper.py"
+                dest: "{{ ansipatch_helper }}"
+                mode: "0700"
+
+            - name: Upload the plan and the package list from before the rollback
+              ansible.builtin.copy:
+                content: "{{ item.content }}"
+                dest: "{{ item.dest }}"
+                mode: "0600"
+              loop:
+                - {content: "{{ fs_rollback[inventory_hostname] | to_json }}", dest: "{{ ansipatch_fs_plan }}"}
+                - {content: "{{ ansipatch_fs_installed.stdout }}", dest: "{{ ansipatch_fs_before }}"}
+              loop_control:
+                label: "{{ item.dest }}"
+
+            - name: Verify that the root is the snapshot (and clean up)
+              ansible.builtin.command:
+                argv: ["{{ ansipatch_python }}", "{{ ansipatch_helper }}", fs-snapshot, verify-merged,
+                       --job-id, "{{ ansipatch_job_id }}", --plan, "{{ ansipatch_fs_plan }}"]
+              register: ansipatch_fs_merged
+              changed_when: false
+
+            # the patch job's helper directory was on the root when the snapshot was taken
+            # (/var/lib/ansipatch/jobs/<job> since 2.7, /var/tmp/ansipatch-<job> for snapshots taken by 2.6)
+            - name: Remove the patch job's helper directory restored with the snapshot
+              when: fs_source_job_id | int > 0
+              ansible.builtin.file:
+                path: "{{ item }}"
+                state: absent
+              loop:
+                - "/var/lib/ansipatch/jobs/{{ fs_source_job_id | int }}"
+                - "/var/tmp/ansipatch-{{ fs_source_job_id | int }}"
+              failed_when: false
+
+            - name: Remove kernels whose package went away with the rollback (separate /boot)
+              ansible.builtin.command:
+                argv: ["{{ ansipatch_python }}", "{{ ansipatch_helper }}", boot-reconcile, --plan, "{{ ansipatch_fs_plan }}",
+                       --pkg-mgr, "{{ ansible_facts.pkg_mgr }}"]
+              register: ansipatch_fs_reconcile
+              changed_when: (ansipatch_fs_reconcile.stdout | from_json).removed | length > 0
+
+            - name: Record filesystem rollback warnings
+              ansible.builtin.set_fact:
+                ansipatch_fs_warnings: >-
+                  {{ ansipatch_fs_warnings
+                     + (ansipatch_fs_merged.stdout | from_json).warnings
+                     + (ansipatch_fs_reconcile.stdout | from_json).warnings
+                     + (['kernels removed from /boot: ' ~ ((ansipatch_fs_reconcile.stdout | from_json).removed
+                         | join(', '))] if (ansipatch_fs_reconcile.stdout | from_json).removed else []) }}
+
+        - name: Refresh installed package inventory
+          ansible.builtin.import_tasks: tasks/packages.yml
+
+        - name: Report result
+          ansible.builtin.command:
+            argv:
+              - "{{ ansipatch_python }}"
+              - "{{ ansipatch_helper }}"
+              - fs-report
+              - --pkg-mgr
+              - "{{ ansible_facts.pkg_mgr }}"
+              - --before
+              - "{{ ansipatch_fs_before }}"
+              - --dry-run
+              - "{{ dry_run | bool | ternary('yes', 'no') }}"
+              - --merged
+              - "{{ (ansipatch_fs_merged is defined and ansipatch_fs_merged is succeeded
+                     and not ansipatch_fs_merged is skipped) | ternary('yes', 'no') }}"
+              - --rebooted
+              - "{{ (ansipatch_reboot.rebooted | default(false)) | ternary('yes', 'no') }}"
+          environment:
+            ANSIPATCH_EXTRA_WARNINGS: "{{ (ansipatch_fs_warnings | default([]) + ansipatch_pkg_warnings | default([])) | to_json }}"
+          changed_when: false
+
+      rescue:
+        - name: Report state after failure
+          when: ansipatch_fs_verify is defined
+          ansible.builtin.command:
+            argv:
+              - "{{ ansipatch_python }}"
+              - "{{ ansipatch_helper }}"
+              - fs-report
+              - --pkg-mgr
+              - "{{ ansible_facts.pkg_mgr }}"
+              - --dry-run
+              - "{{ dry_run | bool | ternary('yes', 'no') }}"
+              - --failed
+              - "yes"
+          environment:
+            ANSIPATCH_EXTRA_WARNINGS: "{{ ansipatch_fs_warnings | default([]) | to_json }}"
+          changed_when: false
+          failed_when: false
+
+        - name: Mark host failed
+          ansible.builtin.fail:
+            msg: >-
+              filesystem rollback failed in task '{{ ansible_failed_task.name | default('?') }}':
+              {{ ((ansible_failed_result.stderr_lines | default([]) | map('trim') | select | list)[:6]
+                  | join(' | ')) or (ansible_failed_result.msg | default('see log')) }}
+
+      always:
+        - name: Remove helper directory
+          ansible.builtin.file:
+            path: "{{ ansipatch_dir }}"
+            state: absent
+          failed_when: false

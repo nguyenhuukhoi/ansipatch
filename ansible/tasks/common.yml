@@ -1,0 +1,95 @@
+---
+# Shared preparation for scan.yml, patch.yml and rollback.yml:
+# facts, root-only helper directory (helper_dir.yml), helper upload, wait for apt/dpkg locks,
+# refresh package lists.
+
+- name: Gather minimal facts
+  ansible.builtin.setup:
+    gather_subset: [min]
+
+- name: Check that the package manager is supported
+  ansible.builtin.assert:
+    that: ansible_facts.pkg_mgr in ['apt', 'dnf']
+    fail_msg: "unsupported package manager '{{ ansible_facts.pkg_mgr }}' (AnsiPatch supports apt and dnf)"
+    quiet: true
+
+- name: Create helper directory (root-owned, under /var/lib/ansipatch)
+  ansible.builtin.import_tasks: helper_dir.yml
+
+- name: Upload AnsiPatch helper
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/files/ansipatch_helper.py"
+    dest: "{{ ansipatch_helper }}"
+    mode: "0700"
+
+# Freshly booted Ubuntu machines run apt-daily / unattended-upgrades, which hold the dpkg and
+# lists locks; apt-get then blocks silently. Wait for them instead of failing or killing them.
+- name: Wait for apt/dpkg locks to be released (apt-daily, unattended-upgrades)
+  when: ansible_facts.pkg_mgr == 'apt'
+  ansible.builtin.shell: |
+    set -u
+    timeout={{ apt_lock_timeout | int }}
+    waited=0
+    locks=""
+    for f in /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock /var/cache/apt/archives/lock; do
+      [ -e "$f" ] && locks="$locks $f"
+    done
+    busy() {
+      if command -v fuser >/dev/null 2>&1; then
+        [ -n "$locks" ] && fuser $locks >/dev/null 2>&1
+      else
+        pgrep -x 'apt|apt-get|aptitude|dpkg|unattended-upgr' >/dev/null 2>&1
+      fi
+    }
+    while busy; do
+      if [ "$waited" -ge "$timeout" ]; then
+        echo "apt/dpkg lock still held after ${timeout}s by:" >&2
+        ps -eo pid,etime,args | grep -E '[a]pt|[d]pkg|[u]nattended' | grep -v "^ *$$ " >&2
+        exit 1
+      fi
+      sleep 5
+      waited=$((waited + 5))
+    done
+    echo "apt/dpkg locks free (waited ${waited}s)"
+  args:
+    executable: /bin/bash
+  register: ansipatch_lock_wait
+  changed_when: false
+
+# A shell task's stdout is not shown in the job console: print how long the host waited.
+- name: Report the apt/dpkg lock wait
+  when: ansible_facts.pkg_mgr == 'apt'
+  ansible.builtin.debug:
+    msg: "{{ ansipatch_lock_wait.stdout | default('') }}"
+
+- name: Refresh apt package lists
+  when: ansible_facts.pkg_mgr == 'apt'
+  ansible.builtin.command:
+    argv:
+      - timeout
+      - "{{ apt_update_timeout | int }}"
+      - apt-get
+      - -q
+      - -o
+      - "DPkg::Lock::Timeout={{ apt_lock_timeout | int }}"
+      - update
+  environment:
+    LANG: C
+    LC_ALL: C
+  register: ansipatch_apt_update
+  changed_when: false
+  failed_when: false
+
+- name: Fail when apt-get update hung
+  when: ansible_facts.pkg_mgr == 'apt' and ansipatch_apt_update.rc == 124
+  ansible.builtin.fail:
+    msg: >-
+      apt-get update did not finish within {{ apt_update_timeout }}s
+      (stuck lock, unreachable mirror or proxy)
+
+- name: Record apt-get update errors (continue with cached package lists)
+  when: ansible_facts.pkg_mgr == 'apt' and ansipatch_apt_update.rc not in [0, 124]
+  ansible.builtin.set_fact:
+    ansipatch_warnings: >-
+      {{ ansipatch_warnings | default([]) + ['apt-get update failed (rc=' ~ ansipatch_apt_update.rc ~ '): '
+         ~ (ansipatch_apt_update.stderr | default('') | trim)[-400:]] }}

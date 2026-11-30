@@ -1,0 +1,83 @@
+---
+# AnsiPatch reboot: reboot the hosts that need it (or every host with force_reboot), wait until they
+# answer over SSH again, then report the running kernel and the reboot-required state.
+# Works on apt and dnf hosts; package locks and pending updates are not involved.
+#   ANSIPATCH_RESULT {"kind": "reboot", "rebooted": true, "kernel": ..., "reboot_required": false}
+#   ANSIPATCH_RESULT {"kind": "reboot", "rebooted": false, "skipped": true, "reason": "no reboot required", ...}
+#   (reason "cannot tell if a reboot is needed" when the check could not tell - with a warning)
+#
+# Whether a host needs a reboot is checked ON THE HOST when the job runs (helper reboot-required:
+# /run/reboot-required on apt, dnf needs-restarting -r on dnf), never taken from the server's last scan,
+# which may be stale either way. A host that cannot tell (dnf without the needs-restarting plugin) is
+# skipped with a warning; a failed check fails the host (it is never rebooted "to be safe").
+#
+# Extra vars (set by AnsiPatch):
+#   reboot_timeout  seconds to wait for the host to come back (Settings > reboot timeout)
+#   patch_serial    hosts rebooted at the same time (default 1). When every host of a batch
+#                   fails, Ansible stops the play: the remaining hosts are not rebooted.
+#   force_reboot    reboot every host, even one that does not need a reboot (job params.force)
+
+- name: AnsiPatch reboot
+  hosts: all
+  gather_facts: false
+  serial: "{{ patch_serial | default(1) | int }}"
+  vars:
+    ansipatch_job_id: manual
+    reboot_timeout: 600
+    force_reboot: false
+    ansipatch_dir: "/var/lib/ansipatch/jobs/{{ ansipatch_job_id }}"
+    ansipatch_helper: "{{ ansipatch_dir }}/ansipatch_helper.py"
+  tasks:
+    - name: Reboot host
+      block:
+        - name: Gather minimal facts
+          ansible.builtin.setup:
+            gather_subset: [min]
+
+        # Before the reboot: the check needs the helper. The directory is on disk (/var/lib), so it
+        # survives the reboot and the status step below still finds the helper.
+        - name: Create helper directory (root-owned, under /var/lib/ansipatch)
+          ansible.builtin.import_tasks: tasks/helper_dir.yml
+
+        - name: Upload AnsiPatch helper
+          ansible.builtin.copy:
+            src: "{{ playbook_dir }}/files/ansipatch_helper.py"
+            dest: "{{ ansipatch_helper }}"
+            mode: "0700"
+
+        - name: Check whether a reboot is required
+          when: not force_reboot | bool
+          ansible.builtin.command:
+            argv: ["{{ ansible_facts.python.executable }}", "{{ ansipatch_helper }}", reboot-required, --pkg-mgr,
+                   "{{ ansible_facts.pkg_mgr }}"]
+          register: ansipatch_reboot_check
+          changed_when: false
+
+        - name: Reboot and wait for the host to come back
+          when: force_reboot | bool or (ansipatch_reboot_check.stdout | from_json).reboot_required
+          ansible.builtin.reboot:
+            msg: "AnsiPatch job {{ ansipatch_job_id }}: reboot requested from AnsiPatch"
+            reboot_timeout: "{{ reboot_timeout | int }}"
+            post_reboot_delay: 10
+          register: ansipatch_reboot
+
+        - name: Report kernel and reboot-required state
+          ansible.builtin.command:
+            argv:
+              - "{{ ansible_facts.python.executable }}"
+              - "{{ ansipatch_helper }}"
+              - status
+              - --pkg-mgr
+              - "{{ ansible_facts.pkg_mgr }}"
+              - --rebooted
+              - "{{ (ansipatch_reboot.rebooted | default(false)) | ternary('yes', 'no') }}"
+              - --skipped
+              - "{{ (ansipatch_reboot is skipped) | ternary('yes', 'no') }}"
+          changed_when: false
+
+      always:
+        - name: Remove helper directory
+          ansible.builtin.file:
+            path: "{{ ansipatch_dir }}"
+            state: absent
+          ignore_errors: true  # noqa ignore-errors

@@ -1,0 +1,40 @@
+---
+# Installed-package inventory, shared by scan.yml and the final report of patch.yml / rollback.yml.
+# The helper dumps the list to a file that is fetched to <packages_dir>/<host>.tsv on the
+# AnsiPatch server, which parses it (app/packages.py) - the list is not sent through the
+# ANSIPATCH_RESULT marker (it would bloat the job log). Failures never fail the host: they become
+# a warning in ansipatch_pkg_warnings and the previous inventory is kept.
+# Needs: ansipatch_dir, ansipatch_helper (uploaded by tasks/common.yml), packages_dir (extra var).
+
+- name: Dump installed package list
+  when: packages_dir | default('') | length > 0
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_facts.python.executable }}"
+      - "{{ ansipatch_helper }}"
+      - dump-packages
+      - --pkg-mgr
+      - "{{ ansible_facts.pkg_mgr }}"
+      - --out
+      - "{{ ansipatch_dir }}/packages.tsv"
+  register: ansipatch_pkg_dump
+  changed_when: false
+  ignore_errors: true  # noqa ignore-errors
+
+- name: Fetch installed package list to the AnsiPatch server
+  when: packages_dir | default('') | length > 0 and ansipatch_pkg_dump is succeeded
+  ansible.builtin.fetch:
+    src: "{{ ansipatch_dir }}/packages.tsv"
+    dest: "{{ packages_dir }}/{{ inventory_hostname }}.tsv"
+    flat: true
+  register: ansipatch_pkg_fetch
+  ignore_errors: true  # noqa ignore-errors
+
+- name: Record package inventory errors
+  when: >-
+    packages_dir | default('') | length > 0
+    and (ansipatch_pkg_dump is failed or ansipatch_pkg_fetch is failed)
+  ansible.builtin.set_fact:
+    ansipatch_pkg_warnings: >-
+      {{ ansipatch_pkg_warnings | default([]) + ['installed package inventory not refreshed: '
+         ~ ((ansipatch_pkg_dump.stderr | default('')) or (ansipatch_pkg_fetch.msg | default('?'))) | trim | truncate(300)] }}

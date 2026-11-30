@@ -1,0 +1,6 @@
+fastapi>=0.110
+uvicorn[standard]>=0.29
+pydantic>=2.5
+apscheduler>=3.10,<4
+ansible-runner>=2.3
+ansible-core>=2.15

@@ -1,0 +1,45 @@
+# /etc/systemd/system/ansipatch.service - AnsiPatch behind nginx (deploy/nginx/ansipatch.conf).
+# Installed in /opt/ansipatch with ./run.sh setup, running as a dedicated system user:
+#
+#   sudo useradd --system --user-group --create-home --home-dir /home/ansipatch --shell /usr/sbin/nologin ansipatch
+#   sudo chown -R ansipatch:ansipatch /opt/ansipatch
+#   sudo install -d -o ansipatch -g ansipatch -m 0700 /home/ansipatch/.ssh
+#   # SSH key for the managed hosts: /home/ansipatch/.ssh/id_ed25519 (0600, owner ansipatch),
+#   # then Settings > Private key path. known_hosts is written to /home/ansipatch/.ssh as well.
+#
+# Proxy for the Launchpad lookup: a drop-in, see docs/DEPLOY.md section 5.1.
+#
+#   sudo systemctl daemon-reload && sudo systemctl enable --now ansipatch
+#   upgrade:  .venv/bin/python -m app.idle && sudo systemctl restart ansipatch
+[Unit]
+Description=AnsiPatch patch management
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=ansipatch
+Group=ansipatch
+WorkingDirectory=/opt/ansipatch
+# 0077: everything the service creates (data/ansipatch.db*, job dirs, /etc archives) is owner-only.
+# The app also enforces data/ 0700 and data/ansipatch.db* 0600 at every start (installs made before 2.7).
+UMask=0077
+# 127.0.0.1 only: port 8080 is not reachable from the network, nginx terminates TLS.
+# --forwarded-allow-ips: trust X-Forwarded-For/-Proto from nginx only (real client IP for the
+# sign-in brake, Secure cookie). Bind elsewhere / proxy on another host -> change BOTH.
+# One worker only: the job queue and the scheduler live in the process.
+ExecStart=/opt/ansipatch/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8080 --workers 1 --forwarded-allow-ips 127.0.0.1
+Restart=on-failure
+# The app waits up to ~40 s for running jobs/cleanups to notice the stop; then systemd kills.
+TimeoutStopSec=60
+# Hardening. NOT ProtectHome (the SSH key and ~/.ansible live in the service user's home) and NOT
+# ProtectClock (device access failed with EPERM under it on systemd 249).
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,524 @@
+---
+# AnsiPatch rollback: bring the packages one patch job changed back to the versions recorded in
+# that job's checkpoint. Ubuntu (apt) and RHEL-family (dnf) hosts. Each host prints one line the
+# backend parses:
+#   ANSIPATCH_RESULT {"kind": "rollback", "changed": [...], "updates": [...], "reboot_required": ...}
+# (The filesystem-snapshot rollback is rollback-fs.yml.)
+#
+# Flow per host
+#   1. tasks/common.yml: facts, helper upload, wait for apt/dpkg locks, apt-get update (normal
+#      mirror; a failure there is only a warning - the rollback does not use that mirror).
+#   2. Compare the live versions with the targets (already at the checkpoint version = skipped).
+#   apt (Ubuntu only):
+#   3. Build a SNAPSHOT-ONLY apt universe in /var/lib/ansipatch/jobs/<job>-apt (never under /etc/apt): deb822 sources for
+#      snapshot.ubuntu.com (one stanza per snapshot ID = when each old version was installed;
+#      release pocket once), its own lists dir and .deb cache (archives), no shared pkgcache.
+#      Nothing is left in /var/cache/apt/archives. EVERY old version comes from
+#      there - job #12 failed when 7 "still published" versions were fetched from a broken
+#      normal mirror after the simulation (which downloads nothing) had passed.
+#   4. apt-get update + apt simulation + install all run with -o Dir::Etc::SourceList /
+#      Dir::Etc::SourceParts / Dir::State::Lists pointing at that universe, so apt cannot pick
+#      the normal mirror for a same-version candidate. /var/lib/apt/lists is not touched.
+#   5. apt-get install --allow-downgrades --no-remove pkg=version ...
+#   6. Remove the universe; plain apt-get update of the normal index (failure tolerated).
+#   7. Restart services using replaced libraries (needrestart).
+#   dnf (2.6):
+#   3. dnf --assumeno downgrade/install name-EVR.arch: every version must be in the ENABLED
+#      repositories (no vault, no snapshot) and nothing may be removed. Never 'dnf history undo'
+#      (it wants to remove the running kernel-core when the patch brought a kernel).
+#   4. Dry run: dnf --downloadonly into the helper directory; real run: the dnf module with
+#      allow_downgrade.
+#   5. Restart the services needs-restarting -s lists (sshd, dbus, systemd-* skipped).
+#   Both:
+#   8. Reboot per policy; report: what changed + fresh pending updates (same scan logic as patch.yml).
+# Kernels are never touched (the server does not send them and the helper skips them).
+#
+# Extra vars (set by AnsiPatch):
+#   rollback_plan     {inventory host name: [{"name", "version", "from", "snapshot", "auto"}]} (dnf: snapshot null;
+#                     "from" = version the patch installed: a host where a package is at neither "from" nor
+#                     "version" fails with "drifted: ..." - 2.7, review F-22)
+#   allow_drift       bool - roll such hosts back anyway (API only, default false)
+#   dry_run           bool - simulate + download the old versions, install nothing
+#   restart_services  bool - restart the services that use replaced libraries
+#   reboot_policy     never | if-required | always
+#   reboot_timeout    seconds to wait for a rebooted host
+#   patch_serial      hosts rolled back at the same time (default 1)
+#   packages_dir      controller directory for the installed-package dump (tasks/packages.yml)
+#   snapshot_probe_max  apt: earlier snapshots tried for a version missing from its snapshot (0 = off;
+#                     each probe adds one snapshot's -updates index to the universe, ~1-3 MB)
+
+- name: AnsiPatch rollback
+  hosts: all
+  gather_facts: false
+  serial: "{{ patch_serial | default(1) | int }}"
+  vars:
+    ansipatch_job_id: manual
+    rollback_plan: {}
+    allow_drift: false
+    dry_run: false
+    restart_services: true
+    reboot_policy: never
+    apt_lock_timeout: 300
+    apt_update_timeout: 600
+    reboot_timeout: 600
+    packages_dir: ""
+    snapshot_probe_max: 3
+    snapshot_base_url: https://snapshot.ubuntu.com
+    ansipatch_dir: "/var/lib/ansipatch/jobs/{{ ansipatch_job_id }}"
+    ansipatch_helper: "{{ ansipatch_dir }}/ansipatch_helper.py"
+    ansipatch_state: "{{ ansipatch_dir }}/state.json"
+    ansipatch_rb_targets: "{{ ansipatch_dir }}/rollback-targets.json"
+    # Separate from ansipatch_dir (0700): apt's sandbox user _apt must reach lists/partial (0755 tree;
+    # the root-owned parents are 0711, see tasks/helper_dir.yml).
+    ansipatch_rb_apt_root: "/var/lib/ansipatch/jobs/{{ ansipatch_job_id }}-apt"
+    ansipatch_rb_apt_opts:
+      - -o
+      - "Dir::Etc::SourceList={{ ansipatch_rb_apt_root }}/sources.list"
+      - -o
+      - "Dir::Etc::SourceParts={{ ansipatch_rb_apt_root }}/sources.list.d"
+      - -o
+      - "Dir::State::Lists={{ ansipatch_rb_apt_root }}/lists"
+      # .debs of the dry run AND the real run land in the universe, not /var/cache/apt/archives:
+      # they go away with it (dry runs used to pile up there - review 25/11 §2.10j).
+      - -o
+      - "Dir::Cache::archives={{ ansipatch_rb_apt_root }}/archives"
+      - -o
+      - "Dir::Cache::pkgcache="
+      - -o
+      - "Dir::Cache::srcpkgcache="
+    ansipatch_python: "{{ ansible_facts.python.executable }}"
+    ansipatch_env:
+      LANG: C
+      LC_ALL: C
+      DEBIAN_FRONTEND: noninteractive
+      NEEDRESTART_MODE: l
+      NEEDRESTART_SUSPEND: "1"
+  tasks:
+    - name: Roll back host
+      block:
+        - name: Validate rollback options
+          ansible.builtin.assert:
+            that:
+              - reboot_policy in ['never', 'if-required', 'always']
+              - inventory_hostname in rollback_plan
+              - rollback_plan[inventory_hostname] | length > 0
+            fail_msg: "no rollback plan for {{ inventory_hostname }} (reboot={{ reboot_policy }})"
+            quiet: true
+
+        - name: Prepare host
+          ansible.builtin.import_tasks: tasks/common.yml
+
+        - name: Refuse hosts that are not Ubuntu with apt
+          when: ansible_facts.pkg_mgr == 'apt'
+          ansible.builtin.assert:
+            that:
+              - ansible_facts.distribution == 'Ubuntu'
+            fail_msg: >-
+              apt rollback downloads old versions from snapshot.ubuntu.com: Ubuntu hosts only - this host is
+              {{ ansible_facts.distribution | default('?') }}
+            quiet: true
+
+        - name: Upload rollback targets
+          ansible.builtin.copy:
+            content: "{{ rollback_plan[inventory_hostname] | to_json }}"
+            dest: "{{ ansipatch_rb_targets }}"
+            mode: "0600"
+
+        - name: Compare live versions with the checkpoint
+          ansible.builtin.command:
+            argv:
+              - "{{ ansipatch_python }}"
+              - "{{ ansipatch_helper }}"
+              - rollback-plan
+              - --pkg-mgr
+              - "{{ ansible_facts.pkg_mgr }}"
+              - --targets
+              - "{{ ansipatch_rb_targets }}"
+              - --state
+              - "{{ ansipatch_state }}"
+              - --snapshot-url
+              - "{{ snapshot_base_url }}"
+              - --job-id
+              - "{{ ansipatch_job_id }}"
+              - --allow-drift
+              - "{{ 'yes' if (allow_drift | bool) else 'no' }}"
+          register: ansipatch_rb_prepare
+          changed_when: false
+
+        - name: Load rollback plan
+          ansible.builtin.set_fact:
+            ansipatch_rb_plan: "{{ ansipatch_rb_prepare.stdout | from_json }}"
+
+        - name: Roll back with apt (snapshot.ubuntu.com)
+          when: ansible_facts.pkg_mgr == 'apt'
+          block:
+            - name: Create the snapshot-only apt universe
+              when: ansipatch_rb_plan.count > 0
+              ansible.builtin.file:
+                path: "{{ item }}"
+                state: directory
+                mode: "0755"
+              loop:
+                - "{{ ansipatch_rb_apt_root }}"
+                - "{{ ansipatch_rb_apt_root }}/sources.list.d"
+                - "{{ ansipatch_rb_apt_root }}/lists"
+                - "{{ ansipatch_rb_apt_root }}/lists/partial"
+                - "{{ ansipatch_rb_apt_root }}/archives"
+                - "{{ ansipatch_rb_apt_root }}/archives/partial"
+
+            - name: Leave the normal mirror out (empty one-line sources.list)
+              when: ansipatch_rb_plan.count > 0
+              ansible.builtin.copy:
+                content: "# AnsiPatch rollback {{ ansipatch_job_id }}: snapshot.ubuntu.com only, see sources.list.d\n"
+                dest: "{{ ansipatch_rb_apt_root }}/sources.list"
+                mode: "0644"
+
+            - name: Write snapshot.ubuntu.com sources (every old version comes from there)
+              when: ansipatch_rb_plan.count > 0
+              ansible.builtin.copy:
+                content: "{{ ansipatch_rb_plan.sources }}"
+                dest: "{{ ansipatch_rb_apt_root }}/sources.list.d/snapshots.sources"
+                mode: "0644"
+
+            - name: Download the snapshot package lists (snapshot sources only)
+              when: ansipatch_rb_plan.count > 0
+              ansible.builtin.command:
+                argv: "{{ ['timeout', apt_update_timeout | string, 'apt-get', '-q'] + ansipatch_rb_apt_opts + ['update'] }}"
+              environment:
+                LANG: C
+                LC_ALL: C
+              register: ansipatch_rb_update
+              changed_when: false
+              failed_when: ansipatch_rb_update.rc == 124
+
+            - name: Record snapshot update errors (the simulation decides)
+              when: ansipatch_rb_plan.count > 0 and ansipatch_rb_update.rc != 0
+              ansible.builtin.set_fact:
+                ansipatch_rb_warnings: >-
+                  {{ ansipatch_rb_warnings | default([]) + ['apt-get update of the snapshot sources reported errors (rc='
+                     ~ ansipatch_rb_update.rc ~ '): ' ~ ((ansipatch_rb_update.stderr_lines | default([]) | select
+                     | list)[:3] | join(' | '))] }}
+
+            # A version missing from its snapshot (wrong hint) is looked for in up to snapshot_probe_max
+            # earlier snapshots; they are added to the universe, so the download/install below sees them.
+            - name: Check that every version can be installed (apt simulation)
+              ansible.builtin.command:
+                argv:
+                  - "{{ ansipatch_python }}"
+                  - "{{ ansipatch_helper }}"
+                  - rollback-check
+                  - --state
+                  - "{{ ansipatch_state }}"
+                  - --probe-max
+                  - "{{ snapshot_probe_max | int }}"
+                  - --apt-root
+                  - "{{ ansipatch_rb_apt_root }}"
+                  - --snapshot-url
+                  - "{{ snapshot_base_url }}"
+                  - --job-id
+                  - "{{ ansipatch_job_id }}"
+              environment:
+                ANSIPATCH_APT_OPTS: "{{ ansipatch_rb_apt_opts | to_json }}"
+              register: ansipatch_rb_check
+              changed_when: false
+
+            - name: Load checked rollback
+              ansible.builtin.set_fact:
+                ansipatch_rb_ready: "{{ ansipatch_rb_check.stdout | from_json }}"
+
+            - name: Show rollback plan
+              ansible.builtin.debug:
+                msg: >-
+                  {{ 'DRY RUN - ' if dry_run | bool else '' }}{{ ansipatch_rb_ready.count }} package(s) to roll back
+                  ({{ ansipatch_rb_plan.already }} already at the checkpoint version,
+                  {{ ansipatch_rb_plan.snapshots | length }} snapshot(s) used{{ ', '
+                  ~ (ansipatch_rb_ready.probed | default([]) | length) ~ ' earlier snapshot(s) probed'
+                  if ansipatch_rb_ready.probed | default([]) else '' }}){{ ': ' ~ (ansipatch_rb_ready.install
+                  | join(', ')) if ansipatch_rb_ready.count else '' }}
+
+            # The simulation downloads nothing; a dry run also fetches the .debs (into the universe's
+            # own archives dir, nothing installed) so an unreachable or broken source shows up before
+            # the real run. The directory is removed with the universe below.
+            - name: Download the old versions without installing them (dry run)
+              when: dry_run | bool and ansipatch_rb_ready.count > 0
+              ansible.builtin.command:
+                argv: "{{ ansipatch_rb_apt_install + ansipatch_rb_apt_opts + ['--download-only', 'install'] + ansipatch_rb_ready.install }}"
+              vars:
+                ansipatch_rb_apt_install: [apt-get, -q, -y, --allow-downgrades, --no-remove, --no-install-recommends,
+                                           -o, "DPkg::Lock::Timeout={{ apt_lock_timeout | int }}"]
+              environment: "{{ ansipatch_env }}"
+              changed_when: false
+
+            - name: Downgrade packages to the checkpoint versions
+              when: not dry_run | bool and ansipatch_rb_ready.count > 0
+              ansible.builtin.command:
+                argv: "{{ ansipatch_rb_apt_install + ansipatch_rb_apt_opts + ['install'] + ansipatch_rb_ready.install }}"
+              vars:
+                # --no-remove: abort instead of removing anything; confold keeps the current /etc files.
+                ansipatch_rb_apt_install:
+                  - apt-get
+                  - -q
+                  - -y
+                  - --allow-downgrades
+                  - --no-remove
+                  - --no-install-recommends
+                  - -o
+                  - "DPkg::Lock::Timeout={{ apt_lock_timeout | int }}"
+                  - -o
+                  - Dpkg::Options::=--force-confdef
+                  - -o
+                  - Dpkg::Options::=--force-confold
+              environment: "{{ ansipatch_env }}"
+              register: ansipatch_rb_install
+
+            - name: Restore 'automatically installed' marks
+              when: not dry_run | bool and ansipatch_rb_ready.auto | length > 0
+              ansible.builtin.command:
+                argv: "{{ ['apt-mark', 'auto'] + ansipatch_rb_ready.auto }}"
+              register: ansipatch_rb_automark
+              changed_when: false
+              failed_when: false
+
+            - name: Record apt-mark errors
+              when: ansipatch_rb_automark.rc | default(0) != 0
+              ansible.builtin.set_fact:
+                ansipatch_rb_warnings: >-
+                  {{ ansipatch_rb_warnings | default([]) + ['apt-mark auto failed: '
+                     ~ ((ansipatch_rb_automark.stderr_lines | default([]) | select | list)[:2] | join(' | '))] }}
+
+            - name: Remove the snapshot-only apt universe
+              ansible.builtin.file:
+                path: "{{ ansipatch_rb_apt_root }}"
+                state: absent
+
+            - name: Refresh the normal package index (apt-get update, failure tolerated)
+              when: ansipatch_rb_plan.count > 0
+              ansible.builtin.command:
+                argv:
+                  - timeout
+                  - "{{ apt_update_timeout | int }}"
+                  - apt-get
+                  - -q
+                  - -o
+                  - "DPkg::Lock::Timeout={{ apt_lock_timeout | int }}"
+                  - update
+              environment:
+                LANG: C
+                LC_ALL: C
+              register: ansipatch_rb_restore
+              changed_when: false
+              failed_when: false  # a broken normal mirror must not fail a rollback that succeeded
+
+            - name: Record normal index refresh errors
+              when: ansipatch_rb_restore.rc | default(0) != 0
+              ansible.builtin.set_fact:
+                ansipatch_rb_warnings: >-
+                  {{ ansipatch_rb_warnings | default([]) + ['apt-get update of the normal mirror failed after the '
+                     ~ 'rollback (rc=' ~ ansipatch_rb_restore.rc ~ ') - the rollback itself is not affected'] }}
+
+            - name: Restart services that still use replaced libraries (needrestart)
+              when: not dry_run | bool and restart_services | bool and ansipatch_rb_ready.count > 0
+              ansible.builtin.shell: |
+                if command -v needrestart >/dev/null 2>&1; then
+                  needrestart -r a -l
+                else
+                  echo "needrestart is not installed - services were not restarted"
+                fi
+              args:
+                executable: /bin/bash
+              environment:
+                LANG: C
+                LC_ALL: C
+                DEBIAN_FRONTEND: noninteractive
+              register: ansipatch_rb_restart
+              failed_when: false
+
+            - name: Record service restart errors
+              when: ansipatch_rb_restart.rc | default(0) != 0
+              ansible.builtin.set_fact:
+                ansipatch_rb_warnings: >-
+                  {{ ansipatch_rb_warnings | default([]) + ['needrestart failed (rc=' ~ ansipatch_rb_restart.rc ~ '): '
+                     ~ ((ansipatch_rb_restart.stderr_lines | default([]) | select | list)[:2] | join(' | '))] }}
+
+        - name: Roll back with dnf (enabled repositories)
+          when: ansible_facts.pkg_mgr == 'dnf'
+          block:
+            - name: Check that every version can be installed (dnf --assumeno)
+              ansible.builtin.command:
+                argv:
+                  - "{{ ansipatch_python }}"
+                  - "{{ ansipatch_helper }}"
+                  - rollback-check
+                  - --pkg-mgr
+                  - dnf
+                  - --state
+                  - "{{ ansipatch_state }}"
+              environment:
+                LANG: C
+                LC_ALL: C
+              register: ansipatch_rb_check
+              changed_when: false
+
+            - name: Load checked rollback (dnf)
+              ansible.builtin.set_fact:
+                ansipatch_rb_ready: "{{ ansipatch_rb_check.stdout | from_json }}"
+
+            - name: Show rollback plan (dnf)
+              ansible.builtin.debug:
+                msg: >-
+                  {{ 'DRY RUN - ' if dry_run | bool else '' }}{{ ansipatch_rb_ready.count }} package(s) to roll back
+                  from the enabled repositories ({{ ansipatch_rb_plan.already }} already at the checkpoint
+                  version){{ ': ' ~ (ansipatch_rb_ready.install | join(', ')) if ansipatch_rb_ready.count else '' }}
+
+            - name: Download the old versions without installing them (dnf dry run)
+              when: dry_run | bool and ansipatch_rb_ready.downgrade | length > 0
+              ansible.builtin.command:
+                argv: "{{ ['dnf', '-y', '-q', 'downgrade', '--downloadonly', '--destdir', ansipatch_dir ~ '/rpms']
+                          + ansipatch_rb_ready.downgrade }}"
+              environment: "{{ ansipatch_env }}"
+              changed_when: false
+
+            - name: Download the removed packages without installing them (dnf dry run)
+              when: dry_run | bool and ansipatch_rb_ready.reinstall | length > 0
+              ansible.builtin.command:
+                argv: "{{ ['dnf', '-y', '-q', 'install', '--downloadonly', '--destdir', ansipatch_dir ~ '/rpms']
+                          + ansipatch_rb_ready.reinstall }}"
+              environment: "{{ ansipatch_env }}"
+              changed_when: false
+
+            - name: Downgrade packages to the checkpoint versions (dnf)
+              when: not dry_run | bool and ansipatch_rb_ready.count > 0
+              ansible.builtin.dnf:
+                name: "{{ ansipatch_rb_ready.install }}"
+                state: present
+                allow_downgrade: true
+              environment: "{{ ansipatch_env }}"
+              register: ansipatch_rb_install
+
+            # needs-restarting -s lists the systemd units that use replaced files. sshd, dbus and the
+            # systemd units themselves are left alone (restarting them can cut the Ansible connection).
+            - name: Restart services that still use replaced libraries (needs-restarting)
+              when: not dry_run | bool and restart_services | bool and ansipatch_rb_ready.count > 0
+              ansible.builtin.shell: |
+                set -u
+                if ! units=$(dnf -q needs-restarting -s 2>/dev/null); then
+                  echo "needs-restarting is not available (install dnf-utils / yum-utils) - services were not restarted"
+                  exit 0
+                fi
+                failed=""
+                for unit in $units; do
+                  case "$unit" in
+                    sshd|sshd.service|dbus|dbus.service|dbus-broker.service|systemd-*|user@*|getty@*|serial-getty@*)
+                      echo "skipped $unit"; continue ;;
+                  esac
+                  if systemctl restart "$unit"; then echo "restarted $unit"; else failed="$failed $unit"; fi
+                done
+                if [ -n "$failed" ]; then echo "restart failed:$failed" >&2; exit 3; fi
+              args:
+                executable: /bin/bash
+              environment:
+                LANG: C
+                LC_ALL: C
+              register: ansipatch_rb_restart
+              changed_when: "'restarted ' in ansipatch_rb_restart.stdout"
+              failed_when: false
+
+            - name: Record service restart errors (dnf)
+              when: ansipatch_rb_restart.rc | default(0) != 0
+              ansible.builtin.set_fact:
+                ansipatch_rb_warnings: >-
+                  {{ ansipatch_rb_warnings | default([]) + ['service restart after the rollback failed: '
+                     ~ ((ansipatch_rb_restart.stderr_lines | default([]) | select | list)[:2] | join(' | '))] }}
+
+        - name: Check whether a reboot is required
+          when: not dry_run | bool and reboot_policy == 'if-required'
+          ansible.builtin.command:
+            argv: ["{{ ansipatch_python }}", "{{ ansipatch_helper }}", reboot-required, --pkg-mgr,
+                   "{{ ansible_facts.pkg_mgr }}"]
+          register: ansipatch_reboot_check
+          changed_when: false
+
+        - name: Reboot host
+          when: >-
+            not dry_run | bool and (reboot_policy == 'always' or (reboot_policy == 'if-required'
+            and (ansipatch_reboot_check.stdout | from_json).reboot_required))
+          ansible.builtin.reboot:
+            msg: "AnsiPatch job {{ ansipatch_job_id }}: rebooting after rollback"
+            reboot_timeout: "{{ reboot_timeout | int }}"
+            post_reboot_delay: 10
+          register: ansipatch_reboot
+
+        - name: Refresh installed package inventory
+          ansible.builtin.import_tasks: tasks/packages.yml
+
+        - name: Report result
+          ansible.builtin.command:
+            argv:
+              - "{{ ansipatch_python }}"
+              - "{{ ansipatch_helper }}"
+              - report
+              - --pkg-mgr
+              - "{{ ansible_facts.pkg_mgr }}"
+              - --kind
+              - rollback
+              - --state
+              - "{{ ansipatch_state }}"
+              - --dry-run
+              - "{{ dry_run | bool | ternary('yes', 'no') }}"
+              - --rebooted
+              - "{{ (ansipatch_reboot.rebooted | default(false)) | ternary('yes', 'no') }}"
+          environment:
+            ANSIPATCH_EXTRA_WARNINGS: "{{ (ansipatch_rb_warnings | default([]) + ansipatch_pkg_warnings | default([])) | to_json }}"
+          changed_when: false
+
+      rescue:
+        # The normal package index was never modified (separate lists dir), so nothing to restore.
+        - name: Remove the snapshot-only apt universe after failure
+          ansible.builtin.file:
+            path: "{{ ansipatch_rb_apt_root }}"
+            state: absent
+          failed_when: false
+
+        - name: Report state after failure
+          when: ansipatch_rb_plan is defined
+          ansible.builtin.command:
+            argv:
+              - "{{ ansipatch_python }}"
+              - "{{ ansipatch_helper }}"
+              - report
+              - --pkg-mgr
+              - "{{ ansible_facts.pkg_mgr }}"
+              - --kind
+              - rollback
+              - --state
+              - "{{ ansipatch_state }}"
+              - --dry-run
+              - "{{ dry_run | bool | ternary('yes', 'no') }}"
+              - --failed
+              - "yes"
+          environment:
+            ANSIPATCH_EXTRA_WARNINGS: "{{ ansipatch_rb_warnings | default([]) | to_json }}"
+          changed_when: false
+          failed_when: false
+
+        # Task name + the first stderr lines (e.g. "E: Failed to fetch ... 404 Not Found"),
+        # not a tail slice that cuts the cause in half.
+        - name: Mark host failed
+          ansible.builtin.fail:
+            msg: >-
+              rollback failed in task '{{ ansible_failed_task.name | default('?') }}':
+              {{ ((ansible_failed_result.stderr_lines | default([]) | map('trim') | select | list)[:6]
+                  | join(' | ')) or (ansible_failed_result.msg | default('see log')) }}
+
+      always:
+        - name: Make sure the snapshot-only apt universe is gone
+          ansible.builtin.file:
+            path: "{{ ansipatch_rb_apt_root }}"
+            state: absent
+          failed_when: false
+
+        - name: Remove helper directory
+          ansible.builtin.file:
+            path: "{{ ansipatch_dir }}"
+            state: absent
+          failed_when: false

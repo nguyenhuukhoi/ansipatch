@@ -1,0 +1,77 @@
+---
+# Root-only home of the job's helper directory (2.7, review F-01).
+#
+# Until 2.6 the helper lived in /var/tmp/ansipatch-<job>. /var/tmp is world-writable and job ids are
+# predictable: a local user could create that directory first, own it, and swap the helper that
+# root runs next. Since 2.7:
+#   /var/lib/ansipatch               root:root 0711
+#   /var/lib/ansipatch/jobs          root:root 0711
+#   /var/lib/ansipatch/jobs/<job>    root:root 0700  helper, state.json, /etc archive (secrets)
+#   /var/lib/ansipatch/jobs/<job>-apt         0755  rollback.yml: snapshot-only apt universe
+# Nobody but root can create anything in the parents. They are 0711, not 0700: apt's sandbox user
+# _apt must traverse them to reach <job>-apt/lists/partial and archives/partial (it never can list
+# them). No path may be a symlink, and an existing parent must be a root-owned directory.
+# Needs: ansipatch_dir (/var/lib/ansipatch/jobs/<job>).
+
+- name: Inspect the AnsiPatch state directories
+  ansible.builtin.stat:
+    path: "{{ item }}"
+    follow: false
+    get_checksum: false
+    get_mime: false
+  loop:
+    - /var/lib/ansipatch
+    - /var/lib/ansipatch/jobs
+    - "{{ ansipatch_dir }}"
+  register: ansipatch_dir_stat
+
+- name: Refuse a symlinked or foreign AnsiPatch state directory
+  ansible.builtin.assert:
+    that:
+      - not item.stat.exists or (item.stat.isdir and not item.stat.islnk and item.stat.uid == 0)
+    fail_msg: >-
+      {{ item.item }} exists but is not a root-owned directory (symlink, file or other owner):
+      refusing to run the helper from there - inspect and remove it by hand
+    quiet: true
+  loop: "{{ ansipatch_dir_stat.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+
+- name: Create the AnsiPatch state directories (root only)
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0711"
+    follow: false
+  loop:
+    - /var/lib/ansipatch
+    - /var/lib/ansipatch/jobs
+
+- name: Create helper directory
+  ansible.builtin.file:
+    path: "{{ ansipatch_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+    follow: false
+
+- name: Check the helper directory
+  ansible.builtin.stat:
+    path: "{{ ansipatch_dir }}"
+    follow: false
+    get_checksum: false
+    get_mime: false
+  register: ansipatch_dir_check
+
+- name: Refuse a helper directory that is not root's
+  ansible.builtin.assert:
+    that:
+      - ansipatch_dir_check.stat.isdir
+      - not ansipatch_dir_check.stat.islnk
+      - ansipatch_dir_check.stat.uid == 0
+      - ansipatch_dir_check.stat.mode == '0700'
+    fail_msg: "{{ ansipatch_dir }} is not a root-owned 0700 directory - refusing to upload the helper"
+    quiet: true

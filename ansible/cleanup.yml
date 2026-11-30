@@ -1,0 +1,34 @@
+---
+# AnsiPatch cleanup after a job whose playbook did not end on its own: canceled, timed out, killed by a
+# signal, or interrupted by a service stop / crash (then at the next start).
+#
+# Cancel/timeout/kill stops ansible-playbook, so the "always" sections of scan/patch/rollback/reboot
+# never run and the helper directories stay on the hosts: /var/lib/ansipatch/jobs/<job> (root, 0700;
+# a canceled patch still holds etc.tar.gz - all of /etc incl. shadow - and state.json) and, for a
+# rollback, the snapshot-only apt universe /var/lib/ansipatch/jobs/<job>-apt. The backend runs this
+# play on the job's hosts right after the job ended (app/runner.py JobRunner._cleanup): own
+# inventory copy in data/jobs/<job>/cleanup/, forks = number of hosts, 120 s timeout.
+# Unreachable hosts and errors never fail anything; the job log lists the hosts left to clean and
+# summary.cleanup records them: the next start retries those hosts only, at most 3 runs in all
+# (app/runner.py MAX_CLEANUP_ATTEMPTS), then gives up (remove by hand, docs/OPERATIONS.md).
+# The /var/tmp paths are those of jobs started by AnsiPatch 2.6 and older (cleanup after an upgrade).
+#
+# Extra vars (set by AnsiPatch): ansipatch_job_id
+
+- name: AnsiPatch cleanup
+  hosts: all
+  gather_facts: false
+  ignore_unreachable: true
+  vars:
+    ansipatch_job_id: manual
+  tasks:
+    - name: Remove helper directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "/var/lib/ansipatch/jobs/{{ ansipatch_job_id }}"
+        - "/var/lib/ansipatch/jobs/{{ ansipatch_job_id }}-apt"
+        - "/var/tmp/ansipatch-{{ ansipatch_job_id }}"
+        - "/var/tmp/ansipatch-{{ ansipatch_job_id }}-apt"
+      ignore_errors: true  # noqa ignore-errors

@@ -1,0 +1,64 @@
+---
+# AnsiPatch scan: refresh package metadata and report pending updates, security flags and
+# reboot-required. Each host prints one line on stdout that the backend parses:
+#   ANSIPATCH_RESULT {"kind": "scan", "pkg_mgr": ..., "updates": [...], "reboot_required": ...}
+#
+# Extra vars (set by AnsiPatch): ansipatch_job_id, apt_lock_timeout,
+#   packages_dir - controller directory for the installed-package dump (tasks/packages.yml)
+#   fs_snapshot_keep - {host: [job ids]} AnsiPatch filesystem snapshots the server still knows; any
+#                      other ansipatch-<job> snapshot of an OLDER job is removed (prune). Unset = no prune.
+#   fs_snapshot_remove - job id: remove only that job's snapshot (Host page > Remove snapshot)
+
+- name: AnsiPatch scan
+  hosts: all
+  gather_facts: false
+  vars:
+    ansipatch_job_id: manual
+    apt_lock_timeout: 300
+    apt_update_timeout: 600
+    packages_dir: ""
+    fs_snapshot_keep: null
+    fs_snapshot_remove: null
+    ansipatch_dir: "/var/lib/ansipatch/jobs/{{ ansipatch_job_id }}"
+    ansipatch_helper: "{{ ansipatch_dir }}/ansipatch_helper.py"
+  tasks:
+    - name: Scan host
+      block:
+        - name: Prepare host
+          ansible.builtin.import_tasks: tasks/common.yml
+
+        - name: Refresh installed package inventory
+          ansible.builtin.import_tasks: tasks/packages.yml
+
+        - name: Remove filesystem snapshots AnsiPatch no longer needs
+          when: fs_snapshot_keep is mapping
+          ansible.builtin.command:
+            argv: >-
+              {{ [ansible_facts.python.executable, ansipatch_helper, 'fs-snapshot', 'prune',
+                  '--job-id', ansipatch_job_id | string,
+                  '--keep', fs_snapshot_keep[inventory_hostname] | default([]) | join(',')]
+                 + (['--remove', fs_snapshot_remove | string] if fs_snapshot_remove else []) }}
+          register: ansipatch_fs_prune
+          changed_when: "(ansipatch_fs_prune.stdout | default('{}') | from_json).removed | default([]) | length > 0"
+          failed_when: false
+
+        - name: Collect pending updates
+          ansible.builtin.command:
+            argv:
+              - "{{ ansible_facts.python.executable }}"
+              - "{{ ansipatch_helper }}"
+              - scan
+              - --pkg-mgr
+              - "{{ ansible_facts.pkg_mgr }}"
+          environment:
+            ANSIPATCH_WARNINGS: "{{ (ansipatch_warnings | default([]) + ansipatch_pkg_warnings | default([])) | to_json }}"
+            ANSIPATCH_FS_PRUNE: >-
+              {{ ansipatch_fs_prune.stdout if (ansipatch_fs_prune.rc | default(1)) == 0
+                 and (ansipatch_fs_prune.stdout | default('')).startswith('{') else 'null' }}
+          changed_when: false
+      always:
+        - name: Remove helper directory
+          ansible.builtin.file:
+            path: "{{ ansipatch_dir }}"
+            state: absent
+          ignore_errors: true  # noqa ignore-errors

@@ -1,0 +1,287 @@
+---
+# AnsiPatch patch: upgrade packages, optionally reboot, then report what changed.
+# Each host prints one line on stdout that the backend parses:
+#   ANSIPATCH_RESULT {"kind": "patch", "changed": [...], "updates": [...], "reboot_required": ...}
+#
+# Extra vars (set by AnsiPatch):
+#   ansipatch_job_id  job id: helper directory /var/lib/ansipatch/jobs/<job>
+#   apt_lock_timeout  seconds to wait for the apt/dpkg locks (Settings > apt lock wait)
+#   packages_dir   controller directory for the installed-package dump (tasks/packages.yml)
+#   patch_mode     all | security | packages
+#   packages       list of package names (patch_mode=packages)
+#   reboot_policy  never | if-required | always
+#   autoremove     bool
+#   dry_run        bool - only report what would be upgraded
+#   patch_serial   hosts patched at the same time (default 1). When every host of a batch
+#                  fails, Ansible stops the play: remaining hosts are left untouched.
+#   reboot_timeout seconds to wait for a rebooted host (Settings > reboot timeout)
+#   checkpoint_dir controller directory for the checkpoint /etc archives. When set, a
+#                  checkpoint (package manifest, unpack times, kernels, snapshot timestamp,
+#                  tar.gz of /etc) is captured before any package changes and reported as
+#                  ANSIPATCH_RESULT {"kind": "checkpoint", ...}; the same JSON is fetched to
+#                  <checkpoint_dir>/<host>/checkpoint.json (the server stores that copy when it
+#                  could not store the marker). Dry runs record the checkpoint without the /etc
+#                  archive. A failed checkpoint (or fetch) stops the host before anything is changed.
+#   fs_snapshot    auto | off - snapshot the root filesystem (LVM thin/thick, btrfs subvolume) with
+#                  the checkpoint (never on a dry run; a failure is only a warning). The probe result
+#                  (type, reason, /boot separate, kernels) is recorded either way.
+#   fs_snapshot_max_gb  size limit of a thick LVM snapshot (GiB)
+
+- name: AnsiPatch patch
+  hosts: all
+  gather_facts: false
+  serial: "{{ patch_serial | default(1) | int }}"
+  vars:
+    ansipatch_job_id: manual
+    patch_mode: security
+    packages: []
+    reboot_policy: never
+    autoremove: false
+    dry_run: false
+    apt_lock_timeout: 300
+    apt_update_timeout: 600
+    reboot_timeout: 600
+    checkpoint_dir: ""
+    packages_dir: ""
+    fs_snapshot: "off"
+    fs_snapshot_max_gb: 4
+    ansipatch_dir: "/var/lib/ansipatch/jobs/{{ ansipatch_job_id }}"
+    ansipatch_helper: "{{ ansipatch_dir }}/ansipatch_helper.py"
+    ansipatch_state: "{{ ansipatch_dir }}/state.json"
+    ansipatch_etc_archive: "{{ ansipatch_dir }}/etc.tar.gz"
+    ansipatch_checkpoint_json: "{{ ansipatch_dir }}/checkpoint.json"
+    ansipatch_python: "{{ ansible_facts.python.executable }}"
+    # needrestart (Ubuntu 22.04+) would otherwise restart services such as docker in the
+    # middle of the run; restarts are handled by the reboot policy instead.
+    ansipatch_env:
+      LANG: C
+      LC_ALL: C
+      DEBIAN_FRONTEND: noninteractive
+      NEEDRESTART_MODE: l
+      NEEDRESTART_SUSPEND: "1"
+  tasks:
+    - name: Patch host
+      block:
+        - name: Validate patch options
+          ansible.builtin.assert:
+            that:
+              - patch_mode in ['all', 'security', 'packages']
+              - reboot_policy in ['never', 'if-required', 'always']
+              - patch_mode != 'packages' or (packages | length > 0)
+            fail_msg: "invalid patch options (mode={{ patch_mode }}, reboot={{ reboot_policy }})"
+            quiet: true
+
+        - name: Prepare host
+          ansible.builtin.import_tasks: tasks/common.yml
+
+        - name: Capture checkpoint before any package change
+          when: checkpoint_dir | length > 0
+          block:
+            # A dry run changes nothing, so there is nothing to restore: no /etc archive (it was
+            # ~560 KB per host per run). The manifest below is still recorded, so the rollback
+            # preview data of a dry run stays the same.
+            - name: Archive /etc for the checkpoint
+              when: not dry_run | bool
+              ansible.builtin.command:
+                argv:
+                  - tar
+                  - --create
+                  - --gzip
+                  - --file
+                  - "{{ ansipatch_etc_archive }}"
+                  - --directory
+                  - /
+                  - --ignore-failed-read
+                  - --warning=no-file-changed
+                  - --warning=no-file-removed
+                  - etc
+              register: ansipatch_etc_tar
+              changed_when: false
+              failed_when: ansipatch_etc_tar.rc not in [0, 1]  # 1 = a file changed while being read
+
+            - name: Fetch /etc archive to the AnsiPatch server
+              when: not dry_run | bool
+              ansible.builtin.fetch:
+                src: "{{ ansipatch_etc_archive }}"
+                dest: "{{ checkpoint_dir }}/{{ inventory_hostname }}/etc.tar.gz"
+                flat: true
+
+            # Before any package change, after the /etc archive. Only one AnsiPatch snapshot per host:
+            # the helper removes the previous one once the new one exists. Never fails the patch.
+            - name: Snapshot the root filesystem (LVM / btrfs)
+              ansible.builtin.command:
+                argv:
+                  - "{{ ansipatch_python }}"
+                  - "{{ ansipatch_helper }}"
+                  - fs-snapshot
+                  - "{{ 'create' if (fs_snapshot == 'auto' and not dry_run | bool) else 'probe' }}"
+                  - --job-id
+                  - "{{ ansipatch_job_id }}"
+                  - --max-gb
+                  - "{{ fs_snapshot_max_gb | int }}"
+              register: ansipatch_fs_snapshot
+              changed_when: false
+              failed_when: false
+
+            - name: Record checkpoint (package manifest, kernels, snapshot timestamp)
+              ansible.builtin.command:
+                argv: >-
+                  {{ [ansipatch_python, ansipatch_helper, 'checkpoint', '--pkg-mgr', ansible_facts.pkg_mgr,
+                      '--json-out', ansipatch_checkpoint_json]
+                     + ([] if dry_run | bool else ['--etc-archive', ansipatch_etc_archive]) }}
+              environment:
+                ANSIPATCH_FS_SNAPSHOT: >-
+                  {{ ansipatch_fs_snapshot.stdout if (ansipatch_fs_snapshot.rc | default(1)) == 0
+                     and (ansipatch_fs_snapshot.stdout | default('')).startswith('{') else 'null' }}
+              changed_when: false
+
+            # Durable copy on the server BEFORE any package change (review F-05): if the server could
+            # not store the marker above, it stores this file when the job ends. A failed fetch fails
+            # the host here, with nothing changed.
+            - name: Fetch checkpoint to the AnsiPatch server
+              ansible.builtin.fetch:
+                src: "{{ ansipatch_checkpoint_json }}"
+                dest: "{{ checkpoint_dir }}/{{ inventory_hostname }}/checkpoint.json"
+                flat: true
+
+        - name: Plan upgrade and snapshot installed packages
+          ansible.builtin.command:
+            argv:
+              - "{{ ansipatch_python }}"
+              - "{{ ansipatch_helper }}"
+              - prepare
+              - --pkg-mgr
+              - "{{ ansible_facts.pkg_mgr }}"
+              - --mode
+              - "{{ patch_mode }}"
+              - --state
+              - "{{ ansipatch_state }}"
+          environment:
+            ANSIPATCH_WARNINGS: "{{ ansipatch_warnings | default([]) | to_json }}"
+            ANSIPATCH_PACKAGES: "{{ packages | to_json }}"
+          register: ansipatch_prepare
+          changed_when: false
+
+        - name: Load upgrade plan
+          ansible.builtin.set_fact:
+            ansipatch_plan: "{{ ansipatch_prepare.stdout | from_json }}"
+
+        - name: Show upgrade plan
+          ansible.builtin.debug:
+            msg: >-
+              {{ 'DRY RUN - ' if dry_run | bool else '' }}mode={{ patch_mode }}:
+              {{ ansipatch_plan.count }} package(s) selected{{ ': ' ~ (ansipatch_plan.targets | join(', '))
+              if ansipatch_plan.count else '' }}
+
+        - name: Upgrade all packages (apt dist-upgrade)
+          when: not dry_run | bool and ansible_facts.pkg_mgr == 'apt' and patch_mode == 'all'
+          ansible.builtin.apt:
+            upgrade: dist
+            lock_timeout: "{{ apt_lock_timeout | int }}"
+          environment: "{{ ansipatch_env }}"
+
+        - name: Upgrade selected packages (apt)
+          when: >-
+            not dry_run | bool and ansible_facts.pkg_mgr == 'apt' and patch_mode != 'all'
+            and ansipatch_plan.targets | length > 0
+          ansible.builtin.apt:
+            name: "{{ ansipatch_plan.targets }}"
+            state: latest
+            only_upgrade: true
+            lock_timeout: "{{ apt_lock_timeout | int }}"
+          environment: "{{ ansipatch_env }}"
+
+        - name: Upgrade packages (dnf)
+          when: >-
+            not dry_run | bool and ansible_facts.pkg_mgr == 'dnf'
+            and (patch_mode != 'packages' or ansipatch_plan.targets | length > 0)
+          ansible.builtin.dnf:
+            name: "{{ ansipatch_plan.targets if patch_mode == 'packages' else '*' }}"
+            state: latest
+            security: "{{ patch_mode == 'security' }}"
+            update_only: true
+          environment: "{{ ansipatch_env }}"
+
+        - name: Remove unused dependencies (apt)
+          when: not dry_run | bool and autoremove | bool and ansible_facts.pkg_mgr == 'apt'
+          ansible.builtin.apt:
+            autoremove: true
+            lock_timeout: "{{ apt_lock_timeout | int }}"
+          environment: "{{ ansipatch_env }}"
+
+        - name: Remove unused dependencies (dnf)
+          when: not dry_run | bool and autoremove | bool and ansible_facts.pkg_mgr == 'dnf'
+          ansible.builtin.dnf:
+            autoremove: true
+          environment: "{{ ansipatch_env }}"
+
+        - name: Check whether a reboot is required
+          when: not dry_run | bool and reboot_policy == 'if-required'
+          ansible.builtin.command:
+            argv: ["{{ ansipatch_python }}", "{{ ansipatch_helper }}", reboot-required, --pkg-mgr,
+                   "{{ ansible_facts.pkg_mgr }}"]
+          register: ansipatch_reboot_check
+          changed_when: false
+
+        - name: Reboot host
+          when: >-
+            not dry_run | bool and (reboot_policy == 'always' or (reboot_policy == 'if-required'
+            and (ansipatch_reboot_check.stdout | from_json).reboot_required))
+          ansible.builtin.reboot:
+            msg: "AnsiPatch job {{ ansipatch_job_id }}: rebooting after patching"
+            reboot_timeout: "{{ reboot_timeout | int }}"
+            post_reboot_delay: 10
+          register: ansipatch_reboot
+
+        - name: Refresh installed package inventory
+          ansible.builtin.import_tasks: tasks/packages.yml
+
+        - name: Report result
+          ansible.builtin.command:
+            argv:
+              - "{{ ansipatch_python }}"
+              - "{{ ansipatch_helper }}"
+              - report
+              - --pkg-mgr
+              - "{{ ansible_facts.pkg_mgr }}"
+              - --state
+              - "{{ ansipatch_state }}"
+              - --dry-run
+              - "{{ dry_run | bool | ternary('yes', 'no') }}"
+              - --rebooted
+              - "{{ (ansipatch_reboot.rebooted | default(false)) | ternary('yes', 'no') }}"
+          environment:
+            ANSIPATCH_EXTRA_WARNINGS: "{{ ansipatch_pkg_warnings | default([]) | to_json }}"
+          changed_when: false
+
+      rescue:
+        - name: Report state after failure
+          when: ansipatch_plan is defined
+          ansible.builtin.command:
+            argv:
+              - "{{ ansipatch_python }}"
+              - "{{ ansipatch_helper }}"
+              - report
+              - --pkg-mgr
+              - "{{ ansible_facts.pkg_mgr }}"
+              - --state
+              - "{{ ansipatch_state }}"
+              - --dry-run
+              - "{{ dry_run | bool | ternary('yes', 'no') }}"
+              - --failed
+              - "yes"
+          changed_when: false
+          ignore_errors: true  # noqa ignore-errors
+
+        - name: Mark host failed
+          ansible.builtin.fail:
+            msg: >-
+              patch failed in task '{{ ansible_failed_task.name | default('?') }}':
+              {{ ansible_failed_result.msg | default('see log') }}
+
+      always:
+        - name: Remove helper directory
+          ansible.builtin.file:
+            path: "{{ ansipatch_dir }}"
+            state: absent
+          ignore_errors: true  # noqa ignore-errors

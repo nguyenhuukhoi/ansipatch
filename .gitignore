@@ -1,0 +1,10 @@
+.venv/
+data/
+__pycache__/
+*.pyc
+.pytest_cache/
+# lab test reports: kept on disk only
+docs/TEST-*.md
+docs/UI-TEST-*.md
+docs/UI-VERIFY-*.md
+docs/history/TEST-*.md

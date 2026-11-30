@@ -1,0 +1,107 @@
+---
+# AnsiPatch /etc compare and restore (job kinds etc-diff / etc-restore), one host per job.
+#
+# etc_mode=diff     tar /etc exactly like the checkpoint in patch.yml, fetch it to
+#                   <etc_fetch_dir>/<host>/etc-live.tar.gz and report
+#                   ANSIPATCH_RESULT {"kind": "etc-diff"}. The AnsiPatch server compares it with the
+#                   checkpoint archive in process (app/etcdiff.py: never extracted) and deletes it.
+# etc_mode=restore  copy the restore archive the server built from the selected checkpoint files
+#                   (regular files only, under etc/), then the helper backs up the current version
+#                   of each of those files to /var/backups/ansipatch/etc-restore-<job>.tar.gz and
+#                   writes them (mode/owner/mtime from the checkpoint). Nothing is ever deleted and
+#                   no service is restarted: restart the affected services or reboot.
+#
+# Extra vars (set by AnsiPatch): ansipatch_job_id, etc_mode, etc_fetch_dir (diff),
+#   etc_restore_archive (restore: controller path of restore.tar.gz)
+
+- name: AnsiPatch /etc compare and restore
+  hosts: all
+  gather_facts: false
+  serial: 1
+  vars:
+    ansipatch_job_id: manual
+    etc_mode: diff
+    etc_fetch_dir: ""
+    etc_restore_archive: ""
+    ansipatch_dir: "/var/lib/ansipatch/jobs/{{ ansipatch_job_id }}"
+    ansipatch_helper: "{{ ansipatch_dir }}/ansipatch_helper.py"
+    ansipatch_etc_live: "{{ ansipatch_dir }}/etc-live.tar.gz"
+    ansipatch_etc_restore: "{{ ansipatch_dir }}/restore.tar.gz"
+    ansipatch_etc_backup: "/var/backups/ansipatch/etc-restore-{{ ansipatch_job_id }}.tar.gz"
+  tasks:
+    - name: Compare or restore /etc
+      block:
+        - name: Validate /etc options
+          ansible.builtin.assert:
+            that:
+              - etc_mode in ['diff', 'restore']
+              - etc_mode != 'diff' or etc_fetch_dir | length > 0
+              - etc_mode != 'restore' or etc_restore_archive | length > 0
+            fail_msg: "invalid /etc job options (etc_mode={{ etc_mode }})"
+            quiet: true
+
+        - name: Gather minimal facts
+          ansible.builtin.setup:
+            gather_subset: [min]
+
+        - name: Create helper directory (root-owned, under /var/lib/ansipatch)
+          ansible.builtin.import_tasks: tasks/helper_dir.yml
+
+        - name: Upload AnsiPatch helper
+          ansible.builtin.copy:
+            src: "{{ playbook_dir }}/files/ansipatch_helper.py"
+            dest: "{{ ansipatch_helper }}"
+            mode: "0700"
+
+        - name: Archive the live /etc
+          when: etc_mode == 'diff'
+          ansible.builtin.command:
+            argv:
+              - tar
+              - --create
+              - --gzip
+              - --file
+              - "{{ ansipatch_etc_live }}"
+              - --directory
+              - /
+              - --ignore-failed-read
+              - --warning=no-file-changed
+              - --warning=no-file-removed
+              - etc
+          register: ansipatch_etc_tar
+          changed_when: false
+          failed_when: ansipatch_etc_tar.rc not in [0, 1]  # 1 = a file changed while being read
+
+        - name: Fetch the live /etc archive to the AnsiPatch server
+          when: etc_mode == 'diff'
+          ansible.builtin.fetch:
+            src: "{{ ansipatch_etc_live }}"
+            dest: "{{ etc_fetch_dir }}/{{ inventory_hostname }}/etc-live.tar.gz"
+            flat: true
+
+        - name: Report the live /etc archive
+          when: etc_mode == 'diff'
+          ansible.builtin.command:
+            argv: ["{{ ansible_facts.python.executable }}", "{{ ansipatch_helper }}", etc-report,
+                   --archive, "{{ ansipatch_etc_live }}"]
+          changed_when: false
+
+        - name: Upload the files to restore
+          when: etc_mode == 'restore'
+          ansible.builtin.copy:
+            src: "{{ etc_restore_archive }}"
+            dest: "{{ ansipatch_etc_restore }}"
+            mode: "0600"
+
+        - name: Restore the selected /etc files (backup first)
+          when: etc_mode == 'restore'
+          ansible.builtin.command:
+            argv: ["{{ ansible_facts.python.executable }}", "{{ ansipatch_helper }}", etc-restore,
+                   --archive, "{{ ansipatch_etc_restore }}", --backup, "{{ ansipatch_etc_backup }}"]
+
+      always:
+        - name: Remove helper directory
+          ansible.builtin.file:
+            path: "{{ ansipatch_dir }}"
+            state: absent
+          failed_when: false
