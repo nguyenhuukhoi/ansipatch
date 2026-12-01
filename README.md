@@ -30,45 +30,57 @@ Bảng yêu cầu đầy đủ (gói cho rollback filesystem, đường mạng t
 
 ## Chạy thử (5 phút)
 
-Trên server Linux sẽ chạy AnsiPatch:
+Trên server Linux sẽ chạy AnsiPatch (mọi lệnh ở đây chạy bằng user thường, không cần root):
 
-1. Lấy đúng một bản phát hành (tag) về thư mục của bạn:
+1. Sau proxy thì khai báo trước, cho cả `git` lẫn `pip` (không có proxy thì bỏ qua):
+
+   ```bash
+   export HTTPS_PROXY=http://<proxy>:<port> HTTP_PROXY=http://<proxy>:<port>
+   ```
+
+2. Lấy đúng một bản phát hành (tag) về thư mục của bạn. Cloud image Debian/Ubuntu/AlmaLinux thường chưa
+   có `git`: `sudo apt install -y git` hoặc `sudo dnf install -y git` trước.
 
    ```bash
    git clone --depth 1 --branch <tag> https://github.com/nguyenhuukhoi/ansipatch.git ~/ansipatch
    cd ~/ansipatch
    ```
 
-   Danh sách tag: `git ls-remote --tags https://github.com/nguyenhuukhoi/ansipatch.git` hoặc trang
-   Releases trên GitHub. Không có `git` trên server: tải `Source code (tar.gz)` của tag từ trang Releases
-   rồi `tar -xzf` vào `~/ansipatch`.
-
-2. Tạo `.venv` và cài thư viện Python (cần internet; sau proxy thì export trước):
+   Dòng "You are in 'detached HEAD' state" là bình thường khi clone một tag. Danh sách tag:
+   `git ls-remote --tags https://github.com/nguyenhuukhoi/ansipatch.git` hoặc trang Releases trên GitHub.
+   Không muốn cài `git`: tải tar.gz của tag rồi bung (dùng `curl`, vì `wget` không đọc biến proxy chữ hoa):
 
    ```bash
-   export HTTPS_PROXY=http://<proxy>:<port> HTTP_PROXY=http://<proxy>:<port>   # chỉ khi sau proxy
+   curl -fL -o /tmp/ansipatch.tar.gz https://github.com/nguyenhuukhoi/ansipatch/archive/refs/tags/<tag>.tar.gz
+   mkdir -p ~/ansipatch && tar -xzf /tmp/ansipatch.tar.gz -C ~/ansipatch --strip-components=1
+   cd ~/ansipatch
+   ```
+
+3. Tạo `.venv` và cài thư viện Python (cần internet; khoảng 30 giây):
+
+   ```bash
    ./run.sh setup
    ```
 
-3. Chạy web UI ở foreground (HTTP thường trên mọi địa chỉ, cổng 8080 — chỉ để thử):
+4. Chạy web UI ở foreground (HTTP thường trên mọi địa chỉ, cổng 8080 — chỉ để thử; Ctrl+C để dừng):
 
    ```bash
    ./run.sh
    ```
 
-4. Ở terminal thứ hai, đọc mật khẩu admin được tạo sẵn:
+5. Ở terminal thứ hai, đọc mật khẩu admin được tạo sẵn:
 
    ```bash
    cat ~/ansipatch/data/initial-password.txt
    ```
 
-Mở `http://<server>:8080`, đăng nhập `admin` với mật khẩu đó rồi đổi mật khẩu của bạn.
+Mở `http://<server>:8080`, đăng nhập `admin` với mật khẩu đó; UI bắt đổi mật khẩu ngay lần đầu.
 
 ## Host đầu tiên (10 phút)
 
-AnsiPatch không cài gì lên host: nó SSH vào bằng key rồi chạy Ansible với `sudo`. Vì thế host chỉ cần ba
-thứ: nhận key SSH của server, sudo không mật khẩu, Python 3. Ví dụ dưới đây dùng host `web1` địa chỉ
-`192.0.2.10`, user `ubuntu`.
+AnsiPatch không cài agent hay gói nào lên host: nó SSH vào bằng key, chép một helper Python (stdlib) vào thư
+mục chỉ root đọc được rồi chạy Ansible với `sudo`. Vì thế host chỉ cần ba thứ: nhận key SSH của server,
+sudo không mật khẩu, Python 3. Ví dụ dưới đây dùng host `web1` địa chỉ `192.0.2.10`, user `ubuntu`.
 
 1. **Trên server** — tạo key riêng cho AnsiPatch (nếu chưa có) và chép sang host:
 
@@ -76,6 +88,16 @@ thứ: nhận key SSH của server, sudo không mật khẩu, Python 3. Ví dụ
    ssh-keygen -t ed25519 -N "" -f ~/.ssh/ansipatch_key -C ansipatch
    ssh-copy-id -i ~/.ssh/ansipatch_key.pub ubuntu@192.0.2.10
    ```
+
+   `ssh-copy-id` hỏi mật khẩu của `ubuntu` trên host. Host chỉ nhận key (cloud image thường tắt đăng nhập
+   mật khẩu → "Permission denied (publickey)"): xác thực bằng key đang có, nhớ `-f` vì không có nó
+   `ssh-copy-id` báo "already exist" mà không thêm gì:
+
+   ```bash
+   ssh-copy-id -f -i ~/.ssh/ansipatch_key.pub -o IdentityFile=~/.ssh/<key-đang-có> ubuntu@192.0.2.10
+   ```
+
+   Hoặc dán nội dung `~/.ssh/ansipatch_key.pub` vào `~/.ssh/authorized_keys` của `ubuntu` trên host qua console.
 
 2. **Trên host** — cho user đó sudo không mật khẩu (bỏ qua nếu đăng nhập bằng `root`):
 
@@ -95,15 +117,17 @@ thứ: nhận key SSH của server, sudo không mật khẩu, Python 3. Ví dụ
    ```
 
 4. **Trong web UI**:
-   - **Settings** → *Private key path* = `/home/<user-chạy-ansipatch>/.ssh/ansipatch_key`, *Default SSH
-     user* = `ubuntu` → **Save**.
-   - **Hosts → Add host**: Name `web1`, Address `192.0.2.10` (user/port để trống nếu như mặc định) → **Save**.
-     Nhiều host: **Import INI** và dán inventory Ansible (`web1 ansible_host=192.0.2.10 ansible_user=ubuntu`).
-   - Hàng `web1` → biểu tượng kính lúp (*Scan now*). Vài giây sau cột *Updates*/*Security* có số; cột SSH xanh.
-     Đỏ thì mở job vừa chạy, console ghi rõ lỗi SSH/sudo.
-5. **Patch thử**: hàng `web1` → **Patch…** → Mode *Security updates only*, để nguyên ô **Dry run** →
-   **Start job**. Trang job liệt kê gói sẽ đổi mà chưa đổi gì. Ưng thì **Run again** và bỏ tick Dry run. Mỗi patch thật ghi checkpoint
-   trước, nên trang job có nút **Rollback…** nếu cần quay lại.
+   - **Settings** → *Private key path* = `/home/<user-chạy-ansipatch>/.ssh/ansipatch_key` (*Default SSH
+     user* mặc định đã là `ubuntu`) → **Save settings**.
+   - **Hosts → Add host**: Name `web1`, Address `192.0.2.10` (user/port để trống nếu như mặc định) → nút
+     **Add host** trong hộp thoại. Nhiều host: **Import INI** và dán inventory Ansible
+     (`web1 ansible_host=192.0.2.10 ansible_user=ubuntu`).
+   - Hàng `web1` → biểu tượng kính lúp (*Scan now*) → xác nhận **Scan**. Vài giây sau cột *Updates*/*Security*
+     có số; cột SSH xanh. Đỏ thì mở job vừa chạy, console ghi rõ lỗi SSH/sudo.
+5. **Patch thử**: hàng `web1` → biểu tượng khiên (*Patch*; hoặc mở host → **Patch…**) → Mode
+   *Security updates only*, để nguyên ô **Dry run** → **Start job**. Trang job liệt kê gói sẽ đổi mà chưa đổi
+   gì. Ưng thì **Run again**, bỏ tick Dry run → **Start job** → xác nhận **Start patching**. Mỗi patch thật ghi
+   checkpoint trước, nên trang job có nút **Rollback…** nếu cần quay lại.
 6. **Reboot**: host nào cần reboot sau patch có nhãn *reboot* trên Dashboard; nút **Reboot…** chỉ reboot host
    đang cần (ô *Force reboot* để ép).
 

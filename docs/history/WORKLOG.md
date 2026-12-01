@@ -1112,3 +1112,9 @@ Kiểm thử:
   repo, không push.
 - Remote: `https://github.com/nguyenhuukhoi/ansipatch` (public); hook `pre-push` cài từ repo
   iscsi-rbd-migration; leak-grep toàn cây + message trước push.
+- 01/12 chiều: Opus làm theo README nguyên văn trên lab-debian13 (server) + lab-alma10 (host), bấm UI thật
+  (Edge headless/CDP): 4 job success (scan, dry run, patch thật, reboot). 9 gap tài liệu → sửa README: proxy
+  khai báo trước cả `git`, cài `git` trên cloud image, đường tải tar.gz bằng `curl --strip-components=1`,
+  `ssh-copy-id -f … -o IdentityFile=` cho host chỉ nhận key, nhãn nút đúng (*Save settings*, *Add host*,
+  xác nhận *Scan*, *Start patching*, biểu tượng khiên *Patch*). Báo cáo ngoài git:
+  `docs/TEST-20261201-readme-walkthrough.md`.
