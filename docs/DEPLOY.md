@@ -62,38 +62,31 @@ của ansible) nằm ở đó — vì thế unit **không** dùng `ProtectHome`.
 
 ## 3. Lấy code
 
-Hai máy: **máy dev** (có clone của repo; repo chưa có remote công khai nên server không `git clone` được) và
-**server** (`<ansipatch-host>`). Luôn cài từ một **tag** đã kiểm, không bao giờ chép cả thư mục làm việc
-(`.git/`, `.venv/` của máy dev, `data/` thử nghiệm sẽ đi theo và đè lên bản cài).
+Luôn cài từ một **tag** đã kiểm (`git ls-remote --tags https://github.com/nguyenhuukhoi/ansipatch.git`), không bao giờ
+`git clone` thẳng vào `/opt/ansipatch` (để `.git/` không nằm cạnh bản cài, và để nâng cấp §10 là thay cây
+file chứ không phải `git pull` trên production).
 
-1. **Máy dev** — đóng gói đúng tag, chỉ các thư mục cần cho server:
-
-   ```bash
-   git -C <đường-dẫn-clone> archive --format=tar.gz -o ansipatch-<tag>.tar.gz <tag>        app ansible static deploy tests run.sh requirements.txt requirements-dev.txt pytest.ini
-   ```
-
-   Kiểm nhanh gói: `tar -tzf ansipatch-<tag>.tar.gz | head` phải thấy `app/__init__.py`; `grep -h __version__`
-   sau khi giải nén (bước 3) phải ra đúng bản của `<tag>`.
-
-2. **Máy dev** — chép sang server:
+1. **Server** — lấy đúng tag về thư mục tạm rồi đóng gói các thư mục cần cho bản cài:
 
    ```bash
-   scp ansipatch-<tag>.tar.gz <ansipatch-host>:/tmp/
+   git clone -q --depth 1 --branch <tag> https://github.com/nguyenhuukhoi/ansipatch.git /tmp/ansipatch-src
+   git -C /tmp/ansipatch-src archive --format=tar.gz -o /tmp/ansipatch-<tag>.tar.gz HEAD        app ansible static deploy tests run.sh requirements.txt requirements-dev.txt pytest.ini
+   rm -rf /tmp/ansipatch-src
    ```
 
-3. **Server** — giải nén vào `/opt/ansipatch` với quyền user `ansipatch` (§2), trả lại bit thực thi:
+   Server không có `git` hoặc không ra được GitHub: làm hai lệnh trên ở máy khác rồi
+   `scp /tmp/ansipatch-<tag>.tar.gz <ansipatch-host>:/tmp/`.
+
+2. **Server** — giải nén vào `/opt/ansipatch` với quyền user `ansipatch` (§2), bảo đảm bit thực thi:
 
    ```bash
    sudo -u ansipatch tar -xzf /tmp/ansipatch-<tag>.tar.gz -C /opt/ansipatch
-   sudo chmod 0755 /opt/ansipatch/run.sh     # git archive trên Windows làm mất bit +x
-   grep __version__ /opt/ansipatch/app/__init__.py
+   sudo chmod 0755 /opt/ansipatch/run.sh     # archive tạo trên Windows làm mất bit +x
+   grep __version__ /opt/ansipatch/app/__init__.py   # phải đúng bản của <tag>
    rm /tmp/ansipatch-<tag>.tar.gz
    ```
 
 `tests/` + `pytest.ini` cho phép `./run.sh test` trên server; `deploy/` chứa unit và site nginx mẫu.
-Khi repo có remote: `git clone --depth 1 --branch <tag> <url> /tmp/ansipatch-src` trên **server** rồi
-`git -C /tmp/ansipatch-src archive …` thay bước 1–2; vẫn không clone thẳng vào `/opt/ansipatch` để `.git/`
-không nằm cạnh bản cài.
 
 ## 4. Virtualenv (sau proxy)
 

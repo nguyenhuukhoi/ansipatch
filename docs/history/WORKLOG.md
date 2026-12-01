@@ -1097,3 +1097,18 @@ Kiểm thử:
   `rebootConfirm`, `rebootSkippedNote`, `rebootCounts`, cột Reboot, `confirmScheduleRun`, nút Reboot with
   Force… và in nguyên văn — khớp các câu ở bảng trên. Chưa chụp lại ảnh trình duyệt cho đợt 2 (để lần kiểm UI
   sau).
+
+## 50. Public hoá repo (01/12/2026)
+
+- Tài liệu: README + DEPLOY §3 viết lại tường minh (máy nào, bước nào); toàn bộ tài liệu kể cả README
+  chuyển tiếng Việt (DOC-AUDIT, REVIEW-astra dịch; DEVELOPER-GUIDE §3 ghi quy ước).
+- Ngoài git: báo cáo kiểm lab (`docs/TEST-*`, `UI-TEST-*`, `UI-VERIFY-*`, `docs/history/TEST-*`) và ảnh có
+  địa chỉ thật (`docs/screenshots/*.png`, `ui-test-20261129/`, `ui-verify-2.7/`) — untrack + `.gitignore`,
+  vẫn trên đĩa; link tới chúng đổi thành tên file thuần.
+- Backlog #25 phần file (Opus): IP lab → `192.0.2.x` / `198.51.100.x`, proxy nội bộ → `proxy.example.net`,
+  `test_docs.py` cấm thêm `172.28.`, `fpt.`, `proxy.`, `c:\users`.
+- Lịch sử git xoá theo quyết định của user: `main` = 1 commit gốc "AnsiPatch 2.8.0 - initial public
+  history", tag `v2.8.0` đặt lại; bản sao lưu lịch sử cũ (đã gỡ mật khẩu bằng `filter-branch`) giữ ngoài
+  repo, không push.
+- Remote: `https://github.com/nguyenhuukhoi/ansipatch` (public); hook `pre-push` cài từ repo
+  iscsi-rbd-migration; leak-grep toàn cây + message trước push.

@@ -30,41 +30,32 @@ Bảng yêu cầu đầy đủ (gói cho rollback filesystem, đường mạng t
 
 ## Chạy thử (5 phút)
 
-Có hai máy: **máy dev** giữ clone của repo này, và **server** Linux sẽ chạy AnsiPatch (có thể là cùng một
-máy). Repo chưa có remote công khai nên server không `git clone` được: bạn đóng gói một tag trên máy dev rồi
-chép sang.
+Trên server Linux sẽ chạy AnsiPatch:
 
-1. **Máy dev** — đóng gói bản muốn thử (chỉ file đã commit; không kèm `.git/`, `.venv/` hay `data/` thử
-   nghiệm của thư mục làm việc):
+1. Lấy đúng một bản phát hành (tag) về thư mục của bạn:
 
    ```bash
-   git -C <đường-dẫn-clone> archive --format=tar.gz -o ansipatch.tar.gz <tag>
-   scp ansipatch.tar.gz <server>:/tmp/
-   ```
-
-2. **Server** — giải nén vào thư mục của bạn:
-
-   ```bash
-   mkdir -p ~/ansipatch
-   tar -xzf /tmp/ansipatch.tar.gz -C ~/ansipatch
+   git clone --depth 1 --branch <tag> https://github.com/nguyenhuukhoi/ansipatch.git ~/ansipatch
    cd ~/ansipatch
-   chmod +x run.sh        # bit +x mất khi archive được tạo trên Windows
    ```
 
-3. **Server** — tạo `.venv` và cài thư viện Python (cần internet; sau proxy thì export trước):
+   Danh sách tag: `git ls-remote --tags https://github.com/nguyenhuukhoi/ansipatch.git` hoặc trang Releases trên GitHub. Không có `git` trên
+   server: tải `Source code (tar.gz)` của tag từ trang Releases rồi `tar -xzf` vào `~/ansipatch`.
+
+2. Tạo `.venv` và cài thư viện Python (cần internet; sau proxy thì export trước):
 
    ```bash
    export HTTPS_PROXY=http://<proxy>:<port> HTTP_PROXY=http://<proxy>:<port>   # chỉ khi sau proxy
    ./run.sh setup
    ```
 
-4. **Server** — chạy web UI ở foreground (HTTP thường trên mọi địa chỉ, cổng 8080 — chỉ để thử):
+3. Chạy web UI ở foreground (HTTP thường trên mọi địa chỉ, cổng 8080 — chỉ để thử):
 
    ```bash
    ./run.sh
    ```
 
-5. **Server, terminal thứ hai** — đọc mật khẩu admin được tạo sẵn:
+4. Ở terminal thứ hai, đọc mật khẩu admin được tạo sẵn:
 
    ```bash
    cat ~/ansipatch/data/initial-password.txt
@@ -73,9 +64,6 @@ chép sang.
 Mở `http://<server>:8080`, đăng nhập `admin` với mật khẩu đó rồi đổi mật khẩu của bạn. Điền đường dẫn
 SSH key ở **Settings -> Private key path**, thêm host bằng **Hosts -> Import INI**, rồi **Scan all**. Job
 patch từ UI mặc định là **dry run** — xem kế hoạch rồi chạy lại không dry run.
-
-Khi repo có remote, `git clone --depth 1 --branch <tag> <url> ~/ansipatch` thay cho bước 1–2. Không bao giờ
-chép cả thư mục làm việc sang server: `.venv/` và `data/` trong đó sẽ được dùng thay vì bản mới.
 
 Cài thật (user `ansipatch` riêng, `/opt/ansipatch`, unit systemd, nginx TLS, proxy, nâng cấp, sao lưu):
 theo [docs/DEPLOY.md](docs/DEPLOY.md).
@@ -116,11 +104,11 @@ docs/       tài liệu (bảng trên)
 run.sh      setup | serve | test | reset-password
 ```
 
-## Trước khi công khai
+## Dữ liệu lab
 
-Đây là repo local chưa có remote. Lịch sử của nó (và `docs/history/`, các báo cáo review) chứa địa chỉ lab,
-tên host và proxy nội bộ, tên file key và một mật khẩu admin lab cũ. Trước khi đưa lên bất cứ đâu công khai:
-đổi mật khẩu đó, thay địa chỉ nội bộ bằng dải RFC 5737, viết lại lịch sử và chạy leak check trên mọi commit
+Repo không chứa địa chỉ, tên máy hay mật khẩu của lab: tài liệu dùng dải địa chỉ RFC 5737 (`192.0.2.0/24`,
+`198.51.100.0/24`) và tên miền ví dụ; báo cáo kiểm lab và ảnh chụp có địa chỉ thật được giữ ngoài git
+(`.gitignore`). Trước mỗi lần push, hook `pre-push` quét rò rỉ trên mọi commit
 ([docs/DEVELOPER-GUIDE.md](docs/DEVELOPER-GUIDE.md) mục 6).
 
 ## Giấy phép

@@ -8,3 +8,7 @@ docs/TEST-*.md
 docs/UI-TEST-*.md
 docs/UI-VERIFY-*.md
 docs/history/TEST-*.md
+# lab screenshots with real addresses: kept on disk only
+docs/screenshots/*.png
+docs/screenshots/ui-test-20261129/
+docs/screenshots/ui-verify-2.7/
