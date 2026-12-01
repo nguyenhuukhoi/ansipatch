@@ -39,8 +39,9 @@ Trên server Linux sẽ chạy AnsiPatch:
    cd ~/ansipatch
    ```
 
-   Danh sách tag: `git ls-remote --tags https://github.com/nguyenhuukhoi/ansipatch.git` hoặc trang Releases trên GitHub. Không có `git` trên
-   server: tải `Source code (tar.gz)` của tag từ trang Releases rồi `tar -xzf` vào `~/ansipatch`.
+   Danh sách tag: `git ls-remote --tags https://github.com/nguyenhuukhoi/ansipatch.git` hoặc trang
+   Releases trên GitHub. Không có `git` trên server: tải `Source code (tar.gz)` của tag từ trang Releases
+   rồi `tar -xzf` vào `~/ansipatch`.
 
 2. Tạo `.venv` và cài thư viện Python (cần internet; sau proxy thì export trước):
 
@@ -61,9 +62,53 @@ Trên server Linux sẽ chạy AnsiPatch:
    cat ~/ansipatch/data/initial-password.txt
    ```
 
-Mở `http://<server>:8080`, đăng nhập `admin` với mật khẩu đó rồi đổi mật khẩu của bạn. Điền đường dẫn
-SSH key ở **Settings -> Private key path**, thêm host bằng **Hosts -> Import INI**, rồi **Scan all**. Job
-patch từ UI mặc định là **dry run** — xem kế hoạch rồi chạy lại không dry run.
+Mở `http://<server>:8080`, đăng nhập `admin` với mật khẩu đó rồi đổi mật khẩu của bạn.
+
+## Host đầu tiên (10 phút)
+
+AnsiPatch không cài gì lên host: nó SSH vào bằng key rồi chạy Ansible với `sudo`. Vì thế host chỉ cần ba
+thứ: nhận key SSH của server, sudo không mật khẩu, Python 3. Ví dụ dưới đây dùng host `web1` địa chỉ
+`192.0.2.10`, user `ubuntu`.
+
+1. **Trên server** — tạo key riêng cho AnsiPatch (nếu chưa có) và chép sang host:
+
+   ```bash
+   ssh-keygen -t ed25519 -N "" -f ~/.ssh/ansipatch_key -C ansipatch
+   ssh-copy-id -i ~/.ssh/ansipatch_key.pub ubuntu@192.0.2.10
+   ```
+
+2. **Trên host** — cho user đó sudo không mật khẩu (bỏ qua nếu đăng nhập bằng `root`):
+
+   ```bash
+   echo 'ubuntu ALL=(ALL) NOPASSWD: ALL' | sudo tee /etc/sudoers.d/ansipatch
+   sudo chmod 0440 /etc/sudoers.d/ansipatch
+   sudo -n true && echo OK        # phải in OK, không hỏi mật khẩu
+   ```
+
+   Python 3: Ubuntu 22.04+, Debian 12+, AlmaLinux/Rocky 9+ có sẵn; AlmaLinux/Rocky 8 cần
+   `sudo dnf install -y python3.12`. Các họ EL cũ có `Defaults requiretty` trong sudoers thì bỏ dòng đó.
+
+3. **Trên server** — kiểm bằng tay đúng cách tool sẽ dùng (phải in `root` mà không hỏi gì):
+
+   ```bash
+   ssh -i ~/.ssh/ansipatch_key ubuntu@192.0.2.10 sudo -n id -un
+   ```
+
+4. **Trong web UI**:
+   - **Settings** → *Private key path* = `/home/<user-chạy-ansipatch>/.ssh/ansipatch_key`, *Default SSH
+     user* = `ubuntu` → **Save**.
+   - **Hosts → Add host**: Name `web1`, Address `192.0.2.10` (user/port để trống nếu như mặc định) → **Save**.
+     Nhiều host: **Import INI** và dán inventory Ansible (`web1 ansible_host=192.0.2.10 ansible_user=ubuntu`).
+   - Hàng `web1` → biểu tượng kính lúp (*Scan now*). Vài giây sau cột *Updates*/*Security* có số; cột SSH xanh.
+     Đỏ thì mở job vừa chạy, console ghi rõ lỗi SSH/sudo.
+5. **Patch thử**: hàng `web1` → **Patch…** → Mode *Security updates only*, để nguyên ô **Dry run** →
+   **Start job**. Trang job liệt kê gói sẽ đổi mà chưa đổi gì. Ưng thì **Run again** và bỏ tick Dry run. Mỗi patch thật ghi checkpoint
+   trước, nên trang job có nút **Rollback…** nếu cần quay lại.
+6. **Reboot**: host nào cần reboot sau patch có nhãn *reboot* trên Dashboard; nút **Reboot…** chỉ reboot host
+   đang cần (ô *Force reboot* để ép).
+
+Mỗi nút, mỗi lựa chọn trong UI: [docs/FEATURES.md](docs/FEATURES.md). Yêu cầu đầy đủ từng họ OS
+(rollback LVM/btrfs, snapshot Ubuntu, SELinux): [docs/DEPLOY.md](docs/DEPLOY.md) mục 1.2.
 
 Cài thật (user `ansipatch` riêng, `/opt/ansipatch`, unit systemd, nginx TLS, proxy, nâng cấp, sao lưu):
 theo [docs/DEPLOY.md](docs/DEPLOY.md).
